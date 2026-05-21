@@ -1,0 +1,294 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Ring Animation</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { background: #000; overflow: hidden; }
+canvas { display: block; }
+</style>
+</head>
+<body>
+<canvas id="c" style="height:100svh;width:100%;"></canvas>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://unpkg.com/three@0.160.0/build/three.module.js"
+  }
+}
+</script>
+<script type="module">
+import * as THREE from "three";
+
+const scene  = new THREE.Scene();
+const canvas = document.getElementById("c");
+
+function getSize() {
+  return {
+    w: canvas.clientWidth  || window.innerWidth,
+    h: canvas.clientHeight || window.innerHeight,
+  };
+}
+
+const { w: W, h: H } = getSize();
+
+const camera = new THREE.PerspectiveCamera(45, W / H, 0.1, 200);
+camera.position.set(0, 0, W > 950 ? 48 : 55);
+
+const renderer = new THREE.WebGLRenderer({
+  canvas,
+  antialias: true,
+  alpha: false,
+  powerPreference: "high-performance",
+});
+renderer.setSize(W, H, false);
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
+renderer.setClearColor(0x000000, 1);
+
+// ── CURVE ────────────────────────────────────────────────────────────────────
+const radius = 50;
+const curvePoints = [];
+for (let i = 0; i < 120; i++) {
+  const a = (i / 120) * Math.PI * 2;
+  curvePoints.push(new THREE.Vector3(Math.cos(a) * radius, 0, Math.sin(a) * radius));
+}
+const curve = new THREE.CatmullRomCurve3(curvePoints, true);
+
+// ── SETTINGS ──────────────────────────────────────────────────────────────────
+const PW           = 11.686284;
+const PH           = 15.5;
+const RING_SPACING = PH + 0.37;
+const RING_Y       = [RING_SPACING, 0, -RING_SPACING];
+const CIRC         = 2 * Math.PI * radius;
+const COUNT        = 26;
+const SLOT         = CIRC / COUNT;
+
+// ── VIDEO SOURCES ─────────────────────────────────────────────────────────────
+// Change these to v1_opt.mp4 etc. after running FFmpeg commands
+const VIDEOS = [
+  "./v1.mp4",
+  "./v2.mp4",
+  "./v3.mp4",
+  "./v4.mp4",
+  "./v5.mp4",
+  "./v6.mp4",
+];
+
+const ring1Vids = VIDEOS;
+const ring2Vids = VIDEOS;
+const ring3Vids = VIDEOS;
+
+// ── VIDEO TEXTURE POOL ────────────────────────────────────────────────────────
+// ONLY 6 video elements total — one per unique source.
+// All planes sharing the same src get the same texture.
+// This is correct — browser decodes each video only once.
+// Lag was never caused by sharing; it was caused by 1080p + no optimization.
+
+const videoPool = {}; // src -> { video, texture }
+
+function getVideoTexture(src) {
+  if (videoPool[src]) return videoPool[src].texture;
+
+  const video       = document.createElement("video");
+  video.src         = src;
+  video.loop        = true;
+  video.muted       = true;
+  video.playsInline = true;
+  video.preload     = "auto";
+  video.setAttribute("muted", "");
+  video.setAttribute("playsinline", "");
+
+  const texture = new THREE.VideoTexture(video);
+  texture.colorSpace    = THREE.SRGBColorSpace;
+  texture.minFilter     = THREE.LinearFilter;
+  texture.magFilter     = THREE.LinearFilter;
+  texture.generateMipmaps = false;
+
+  // ✅ FIX: needsUpdate = TRUE (not false!) on every new video frame
+  if ("requestVideoFrameCallback" in video) {
+    const onFrame = () => {
+      texture.needsUpdate = true; // ← correct
+      video.requestVideoFrameCallback(onFrame);
+    };
+    video.requestVideoFrameCallback(onFrame);
+  }
+  // Fallback handled in animate loop below
+
+  // Play only after enough data is buffered
+  video.addEventListener("canplaythrough", () => {
+    video.play().catch(() => {});
+  }, { once: true });
+
+  video.load();
+
+  videoPool[src] = { video, texture };
+  return texture;
+}
+
+// Resume all on user interaction (mobile autoplay policy)
+function resumeAll() {
+  Object.values(videoPool).forEach(({ video }) => {
+    if (video.paused) video.play().catch(() => {});
+  });
+}
+document.addEventListener("click",      resumeAll, { once: true });
+document.addEventListener("touchstart", resumeAll, { once: true });
+
+// ── ROUNDED ALPHA MASK ────────────────────────────────────────────────────────
+function makeRoundedAlphaMask(r, w, h) {
+  const cv  = document.createElement("canvas");
+  cv.width  = w;
+  cv.height = h;
+  const ctx = cv.getContext("2d");
+  ctx.clearRect(0, 0, w, h);
+  ctx.fillStyle = "white";
+  ctx.beginPath();
+  ctx.moveTo(r, 0);
+  ctx.lineTo(w - r, 0); ctx.quadraticCurveTo(w, 0, w, r);
+  ctx.lineTo(w, h - r); ctx.quadraticCurveTo(w, h, w - r, h);
+  ctx.lineTo(r, h);     ctx.quadraticCurveTo(0, h, 0, h - r);
+  ctx.lineTo(0, r);     ctx.quadraticCurveTo(0, 0, r, 0);
+  ctx.closePath();
+  ctx.fill();
+  const tex = new THREE.CanvasTexture(cv);
+  tex.minFilter = THREE.LinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  return tex;
+}
+const alphaMask = makeRoundedAlphaMask(28, 300, 390);
+
+// ── GEOMETRY ──────────────────────────────────────────────────────────────────
+const geometry = new THREE.PlaneGeometry(PW, PH);
+
+function getBaseBrightness(worldZ) {
+  const norm = (worldZ / radius + 1) / 2;
+  return 0.4 + 0.6 * Math.pow(norm, 2);
+}
+
+// ── PLANES ────────────────────────────────────────────────────────────────────
+const allPlanes = [];
+
+function createPlanesForLine(lineY, videos) {
+  const planes = [];
+  for (let i = 0; i < COUNT; i++) {
+    const src     = videos[i % videos.length];
+    const texture = getVideoTexture(src);
+
+    const material = new THREE.MeshBasicMaterial({
+      map:         texture,
+      alphaMap:    alphaMask,
+      transparent: true,
+      side:        THREE.DoubleSide,
+      color:       new THREE.Color(1, 1, 1),
+    });
+
+    const mesh = new THREE.Mesh(geometry, material);
+    scene.add(mesh);
+
+    const plane = {
+      mesh,
+      material,
+      t:                 (i * SLOT) / CIRC,
+      lineY,
+      currentBrightness: 1,
+      baseBrightness:    1,
+    };
+
+    planes.push(plane);
+    allPlanes.push(plane);
+  }
+  return planes;
+}
+
+const ring1Planes = createPlanesForLine(RING_Y[0], ring1Vids);
+const ring2Planes = createPlanesForLine(RING_Y[1], ring2Vids);
+const ring3Planes = createPlanesForLine(RING_Y[2], ring3Vids);
+
+// ── MOUSE ─────────────────────────────────────────────────────────────────────
+const mouse = new THREE.Vector2(9999, 9999);
+window.addEventListener("mousemove", (e) => {
+  mouse.x =  (e.clientX / canvas.clientWidth)  * 2 - 1;
+  mouse.y = -(e.clientY / canvas.clientHeight) * 2 + 1;
+});
+window.addEventListener("mouseleave", () => mouse.set(9999, 9999));
+
+// ── HELPERS ───────────────────────────────────────────────────────────────────
+const raycaster = new THREE.Raycaster();
+const _v    = new THREE.Vector3();
+const _look = new THREE.Vector3();
+const _col  = new THREE.Color();
+const _wp   = new THREE.Vector3();
+const HOVER_RADIUS = 120;
+
+// ── MOVE ──────────────────────────────────────────────────────────────────────
+function movePlanes(planes, dir) {
+  const speed = dir * 0.00008;
+  for (let i = 0; i < planes.length; i++) {
+    const p = planes[i];
+    p.t += speed;
+    if (p.t > 1) p.t -= 1;
+    if (p.t < 0) p.t += 1;
+    curve.getPointAt(p.t, _v);
+    p.mesh.position.set(_v.x, _v.y + p.lineY, _v.z);
+    _look.set(0, p.lineY, 0);
+    p.mesh.lookAt(_look);
+    p.baseBrightness = getBaseBrightness(_v.z);
+  }
+}
+
+// ── HOVER ─────────────────────────────────────────────────────────────────────
+function updateBrightness() {
+  raycaster.setFromCamera(mouse, camera);
+  const hits    = raycaster.intersectObjects(allPlanes.map(p => p.mesh));
+  const hitMesh = hits.length ? hits[0].object : null;
+  const mx = ( mouse.x + 1) / 2 * canvas.clientWidth;
+  const my = (-mouse.y + 1) / 2 * canvas.clientHeight;
+
+  for (let i = 0; i < allPlanes.length; i++) {
+    const p = allPlanes[i];
+    _wp.copy(p.mesh.position).project(camera);
+    const sx = ( _wp.x + 1) / 2 * canvas.clientWidth;
+    const sy = (-_wp.y + 1) / 2 * canvas.clientHeight;
+    const dist     = Math.sqrt((sx - mx) ** 2 + (sy - my) ** 2);
+    const hover    = Math.max(0, 1 - dist / HOVER_RADIUS);
+    const hitBoost = p.mesh === hitMesh ? 0.25 : 0;
+    const target   = Math.min(1, p.baseBrightness + hover * 0.5 + hitBoost);
+    p.currentBrightness += (target - p.currentBrightness) * 0.08;
+    _col.setScalar(p.currentBrightness);
+    p.material.color.copy(_col);
+  }
+}
+
+// ── ANIMATE ───────────────────────────────────────────────────────────────────
+function animate() {
+  requestAnimationFrame(animate);
+
+  // Fallback needsUpdate for browsers without requestVideoFrameCallback
+  if (!("requestVideoFrameCallback" in HTMLVideoElement.prototype)) {
+    Object.values(videoPool).forEach(({ texture }) => {
+      texture.needsUpdate = true;
+    });
+  }
+
+  movePlanes(ring1Planes, +1);
+  movePlanes(ring2Planes, -1);
+  movePlanes(ring3Planes, +1);
+  updateBrightness();
+  renderer.render(scene, camera);
+}
+
+animate();
+
+// ── RESIZE ────────────────────────────────────────────────────────────────────
+window.addEventListener("resize", () => {
+  const { w, h } = getSize();
+  camera.aspect = w / h;
+  camera.updateProjectionMatrix();
+  renderer.setSize(w, h, false);
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
+});
+</script>
+</body>
+</html>
